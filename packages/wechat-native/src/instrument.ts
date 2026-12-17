@@ -522,42 +522,59 @@ function readStdString(p: NativePointer): string {
 }
 let traceSends = false;
 const sendTraces: SendTrace[] = [];
-for (const [address, argument] of [
-  [0x64ccca0, 2],
-  [0x82e61c0, 1],
-])
-  Interceptor.attach(base.add(address), {
-    onEnter(args) {
-      if (!traceSends || sendTraces.length >= 16) return;
-      try {
-        const message = args[argument].readPointer();
-        const strings = [];
-        for (let offset = 0; offset < 512; offset += 8) {
+// Diagnostic send-trace hooks are attached only while tracing is enabled.
+// Full Interceptor entry hooks on these functions run their JS callback on
+// whichever WeChat coroutine stack is active; keeping them permanently
+// attached (even with an early return) adds stack and invocation state to
+// coroutine-sensitive native code for no production benefit.
+let sendTraceListeners: InvocationListener[] = [];
+function setSendTraceHooks(enabled: boolean) {
+  if (!enabled) {
+    for (const listener of sendTraceListeners) listener.detach();
+    sendTraceListeners = [];
+    Interceptor.flush();
+    return;
+  }
+  if (sendTraceListeners.length) return;
+  for (const [address, argument] of [
+    [0x64ccca0, 2],
+    [0x82e61c0, 1],
+  ])
+    sendTraceListeners.push(
+      Interceptor.attach(base.add(address), {
+        onEnter(args) {
+          if (!traceSends || sendTraces.length >= 16) return;
           try {
-            const field = message.add(offset),
-              long = (field.readU8() & 1) !== 0;
-            const length = long ? field.add(8).readU64().toNumber() : field.readU8() >>> 1;
-            const capacity = long ? field.readU64().toNumber() - 1 : 23;
-            if (length > 0 && length <= 8192 && length < capacity && capacity <= 262144)
-              strings.push({ offset, value: readStdString(field) });
-          } catch {}
-        }
-        sendTraces.push({
-          entry: address.toString(16),
-          vtable: message.readPointer().sub(base).toString(),
-          bytes: Array.from(new Uint8Array(readBytes(message, 512)))
-            .map((b) => b.toString(16).padStart(2, "0"))
-            .join(""),
-          strings,
-          callers: Thread.backtrace(this.context, Backtracer.ACCURATE).map((p) =>
-            p.sub(base).toString(),
-          ),
-        });
-      } catch (error) {
-        sendTraces.push({ error: String(error) });
-      }
-    },
-  });
+            const message = args[argument].readPointer();
+            const strings = [];
+            for (let offset = 0; offset < 512; offset += 8) {
+              try {
+                const field = message.add(offset),
+                  long = (field.readU8() & 1) !== 0;
+                const length = long ? field.add(8).readU64().toNumber() : field.readU8() >>> 1;
+                const capacity = long ? field.readU64().toNumber() - 1 : 23;
+                if (length > 0 && length <= 8192 && length < capacity && capacity <= 262144)
+                  strings.push({ offset, value: readStdString(field) });
+              } catch {}
+            }
+            sendTraces.push({
+              entry: address.toString(16),
+              vtable: message.readPointer().sub(base).toString(),
+              bytes: Array.from(new Uint8Array(readBytes(message, 512)))
+                .map((b) => b.toString(16).padStart(2, "0"))
+                .join(""),
+              strings,
+              callers: Thread.backtrace(this.context, Backtracer.ACCURATE).map((p) =>
+                p.sub(base).toString(),
+              ),
+            });
+          } catch (error) {
+            sendTraces.push({ error: String(error) });
+          }
+        },
+      }),
+    );
+}
 const assignString = new NativeFunction(base.add(0x450fdb0), "pointer", ["pointer", "pointer"]);
 const uploads = createUploadHooks(base, OUTBOUND, readStdString, stdString);
 function exactJSON(s: string): NativeSendResult {
@@ -862,6 +879,7 @@ rpc.exports = {
   },
   traces(enabled: unknown, clear: unknown) {
     traceSends = enabled === true;
+    setSendTraceHooks(traceSends);
     if (clear) sendTraces.length = 0;
     return { enabled: traceSends, traces: sendTraces.slice() };
   },
